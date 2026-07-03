@@ -1,0 +1,20 @@
+{
+  "zsxq": {
+    "_comment": "知识星球 — 浏览器抓 Cookie，打开 zsxq.com → F12 → Application → Cookies → 复制 zsxq_access_token",
+    "cookie": "zsxq_access_token=你的token; 其他cookie...",
+    "groupId": "你的星球ID"
+  },
+  "qq": {
+    "_comment": "QQ 机器人 — 注册地址 https://q.qq.com，groupOpenid 运行 node get-openid.mjs 获取",
+    "appid": "你的QQ机器人appid",
+    "secret": "你的QQ机器人secret",
+    "groupOpenid": "目标群的openId"
+  },
+  "push": {
+    "_comment": "推送行为配置",
+    "intervalMinutes": 2,
+    "initLimit": 20,
+    "checkLimit": 5,
+    "sendDelayMs": 3500
+  }
+}

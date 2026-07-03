@@ -1,0 +1,24 @@
+# 依赖
+node_modules/
+
+# 运行时生成的数据文件
+pushed.json
+.qq-token-cache.json
+
+# 守护进程锁
+.daemon.lock
+
+# 日志
+logs/
+
+# 敏感配置（包含 cookie / secret 等真实凭证，切勿提交）
+config.json
+
+# 系统文件
+.DS_Store
+Thumbs.db
+
+# IDE
+.vscode/
+.idea/
+.codebuddy/
