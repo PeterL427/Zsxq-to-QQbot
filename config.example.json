@@ -10,6 +10,12 @@
     "secret": "你的QQ机器人secret",
     "groupOpenid": "目标群的openId"
   },
+  "feishu": {
+    "_comment": "飞书应用机器人 — 不配则不启用飞书端。chatId 必填(oc_开头)；appId/appSecret 必填",
+    "appId": "你的飞书应用AppID",
+    "appSecret": "你的飞书应用AppSecret",
+    "chatId": "目标群的群会话ID(oc_开头)"
+  },
   "push": {
     "_comment": "推送行为配置",
     "intervalMinutes": 2,

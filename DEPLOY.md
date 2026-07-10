@@ -12,7 +12,7 @@
 | 操作系统 | Linux / macOS |
 | 内存 | >= 512MB（含 Playwright 则需要 1GB+） |
 | 磁盘 | >= 500MB（含 Playwright + Chromium 则需要 2GB+） |
-| 网络 | 可访问 `api.zsxq.com`、`api.sgroup.qq.com`、`bots.qq.com` |
+| 网络 | 可访问 `api.zsxq.com`、`api.sgroup.qq.com`、`bots.qq.com`（启用飞书时还需 `open.feishu.cn`） |
 
 ---
 
@@ -51,6 +51,22 @@ node get-openid.mjs
 在目标 QQ 群里 @机器人 发任意消息，脚本自动捕获 `groupOpenid` 写入配置。
 
 > 注意：这一步需要机器能连上 QQ WebSocket，如果服务器网络特殊可能需要本地先跑好再同步配置。
+
+### 1.4 飞书应用机器人（可选）
+
+如需同步推送到飞书群：
+
+1. 在 [飞书开放平台](https://open.feishu.cn) 创建企业自建应用，拿到 `App ID` / `App Secret`
+2. 应用开通「机器人」能力 + 权限：
+   - `im:message:send_as_bot`（以应用身份发消息）
+   - `im:resource`（上传图片）
+3. 发布应用版本
+4. 获取目标群的群会话 ID（`chat_id`，`oc_` 开头）：
+   - 把应用/机器人加入目标群
+   - 调用 `GET /open-apis/im/v1/chats` 列出机器人所在群，拿到 `chat_id`
+5. 把 `appId` / `appSecret` / `chatId` 填入 `config.json` 的 `feishu` 块
+
+> 应用机器人方式不需 webhook、不需签名，统一用 `tenant_access_token` 发消息。
 
 ---
 
@@ -175,6 +191,12 @@ cat pushed.json | python3 -m json.tool
     "secret": "QQ机器人ClientSecret",
     "groupOpenid": "目标群的openId"
   },
+  "feishu": {
+    "_comment": "可选 — 不配则不启用飞书端",
+    "appId": "飞书应用AppID",
+    "appSecret": "飞书应用AppSecret",
+    "chatId": "目标群会话ID(oc_开头)"
+  },
   "push": {
     "intervalMinutes": 2,
     "initLimit": 20,
@@ -191,6 +213,9 @@ cat pushed.json | python3 -m json.tool
 | `qq.appid` | string | - | QQ 机器人 AppID |
 | `qq.secret` | string | - | QQ 机器人 ClientSecret |
 | `qq.groupOpenid` | string | - | 目标群 openId，运行 `get-openid.mjs` 获取 |
+| `feishu.appId` | string | - | 飞书企业自建应用 App ID |
+| `feishu.appSecret` | string | - | 飞书企业自建应用 App Secret |
+| `feishu.chatId` | string | - | 目标群会话 ID（oc_ 开头），配了才启用飞书端 |
 | `push.intervalMinutes` | number | 2 | 轮询间隔（分钟） |
 | `push.initLimit` | number | 20 | 首次初始化最近 N 条 |
 | `push.checkLimit` | number | 5 | 每次轮询检查最近 N 条 |
@@ -239,6 +264,17 @@ cp pushed.json ~/backups/pushed-$(date +%Y%m%d).json
 1. 复制多份项目目录
 2. 每个目录配置不同的 `config.json`（不同的 `groupOpenid`）
 3. 分别启动守护进程
+
+### Q: 飞书端发不出消息？
+
+常见原因：
+1. `feishu.chatId` 配错 → 确认是 `oc_` 开头的群会话 ID
+2. `feishu.appId`/`appSecret` 配错 → 在飞书开放平台核对应用凭证
+3. 应用未开通权限 → 确认勾选 `im:message:send_as_bot` 和 `im:resource`
+4. 应用未加入目标群 → 把机器人加入群聊
+5. 飞书频控（应用维度） → 调大 `push.sendDelayMs`，或等待自动重试
+
+> 飞书端失败不会影响 QQ 端推送，日志中 `🔵 飞书` 行可查看失败原因。
 
 ### Q: 频繁提示"Playwright 也失败"？
 

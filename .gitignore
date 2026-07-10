@@ -4,12 +4,14 @@ node_modules/
 # 运行时生成的数据文件
 pushed.json
 .qq-token-cache.json
+.feishu-token-cache.json
 
 # 守护进程锁
 .daemon.lock
 
 # 日志
 logs/
+*.log
 
 # 敏感配置（包含 cookie / secret 等真实凭证，切勿提交）
 config.json

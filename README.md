@@ -1,8 +1,8 @@
 # qq-bot-forward
 
-**知识星球 → QQ 群 消息转发**
+**知识星球 → QQ 群 / 飞书群 消息转发**
 
-自动拉取知识星球最新主题，推送到 QQ 群，支持文字 + 图片。内置双通道拉取（Cookie API / Playwright 浏览器自动化）自动降级，适合服务器长期运行。
+自动拉取知识星球最新主题，推送到 QQ 群和/或飞书群，支持文字 + 图片。内置双通道拉取（Cookie API / Playwright 浏览器自动化）自动降级，适合服务器长期运行。飞书端为可选发送端，不配置则只走 QQ。
 
 ---
 
@@ -13,7 +13,8 @@ qq-bot-forward/
 ├── lib/
 │   ├── zsxq.mjs          # 知识星球 Cookie API — 主拉取通道
 │   ├── zsxq-pw.mjs       # 知识星球 Playwright — 备选拉取通道
-│   └── qqbot.mjs          # QQ Bot API 封装（token 管理、消息/图片发送）
+│   ├── qqbot.mjs          # QQ Bot API 封装（token 管理、消息/图片发送）
+│   └── feishu.mjs         # 飞书自定义机器人封装（webhook/签名/图片上传）
 │
 ├── index.mjs              # 主程序 — 单次推送执行
 ├── daemon.mjs             # 守护进程 — 定时轮询、日志记录
@@ -22,8 +23,9 @@ qq-bot-forward/
 ├── config.json            # 全局配置（星球/QQ/推送参数）
 ├── package.json           # 项目元信息 + npm scripts
 │
-├── pushed.json            # 已推送记录（运行时自动生成）
-└── .qq-token-cache.json   # QQ Bot access_token 缓存（运行时自动生成）
+├── pushed.json                # 已推送记录（运行时自动生成）
+├── .qq-token-cache.json       # QQ Bot access_token 缓存（运行时自动生成）
+└── .feishu-token-cache.json   # 飞书 tenant_access_token 缓存（运行时自动生成，仅图文模式）
 ```
 
 ## 核心功能
@@ -31,7 +33,8 @@ qq-bot-forward/
 | 功能 | 说明 |
 |------|------|
 | 双通道拉取 | Cookie API 为主，Playwright 浏览器自动化为备，API 故障时自动切换 |
-| 文字 + 图片 | 自动提取纯文本 + 下载/上传图片到 QQ 群 |
+| 多发送端 | 默认推送到 QQ 群；可选启用飞书群发送端（图文混排或纯文本） |
+| 文字 + 图片 | 自动提取纯文本 + 下载/上传图片到 QQ 群 / 飞书群 |
 | 去重推送 | `pushed.json` 记录已推送 topic_id，增量模式不会重复 |
 | 时间正序 | 同一轮抓取的多条消息按原始发布时间从早到晚推送 |
 | 频控重试 | 遇到 429 限流自动指数退避重试（最多 3 次） |
@@ -66,6 +69,12 @@ npm install
     "appid": "你的QQ机器人appid",
     "secret": "你的QQ机器人secret",
     "groupOpenid": "稍后通过get-openid.mjs获取"
+  },
+  "feishu": {
+    "_comment": "可选 — 不配则不启用飞书端。chatId 必填(oc_开头)；appId/appSecret 必填",
+    "appId": "你的飞书应用AppID",
+    "appSecret": "你的飞书应用AppSecret",
+    "chatId": "目标群的群会话ID(oc_开头)"
   },
   "push": {
     "intervalMinutes": 2,
@@ -157,6 +166,15 @@ npx playwright install chromium
 | `secret` | QQ 机器人 ClientSecret |
 | `groupOpenid` | 目标 QQ 群的 openId（运行 `get-openid.mjs` 获取） |
 
+### `feishu`（可选）
+| 字段 | 说明 |
+|------|------|
+| `appId` | 飞书企业自建应用 App ID |
+| `appSecret` | 飞书企业自建应用 App Secret |
+| `chatId` | 目标群会话 ID（`oc_` 开头）。配了才启用飞书端 |
+
+> 需在[飞书开放平台](https://open.feishu.cn)创建企业自建应用并开通「机器人」能力 + 权限 `im:message:send_as_bot`、`im:resource`，然后把应用加入目标群。
+
 ### `push`
 | 字段 | 默认值 | 说明 |
 |------|--------|------|
@@ -171,6 +189,7 @@ npx playwright install chromium
 |------|------|----------|
 | `pushed.json` | 记录已推送的 topic_id 和时间 | 自动生成，运行时写入，关键文件需备份 |
 | `.qq-token-cache.json` | QQ Bot access_token 缓存 | 自动管理，可随时删除 |
+| `.feishu-token-cache.json` | 飞书 tenant_access_token 缓存（仅图文模式） | 自动管理，可随时删除 |
 
 ## 注意事项
 

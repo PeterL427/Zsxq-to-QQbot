@@ -1,0 +1,16 @@
+version: '3.8'
+
+services:
+  daemon:
+    build: .
+    image: qq-bot-forward:latest
+    container_name: qq-bot-forward
+    restart: unless-stopped
+    # 挂载当前目录：config/pushed/logs/token-cache 直接持久化到宿主机
+    volumes:
+      - .:/app
+      - /app/node_modules        # 用容器内构建的依赖，避免被宿主机覆盖
+    environment:
+      - TZ=Asia/Shanghai
+    command: node daemon.mjs --log-dir ./logs
+    # 崩溃自动重启，日志查看：docker logs -f qq-bot-forward

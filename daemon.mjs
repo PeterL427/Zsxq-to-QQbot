@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 /**
- * 知识星球 → QQ 群 消息转发 守护进程
+ * 知识星球 → QQ 群 / 飞书群 消息转发 守护进程
  *
- * 定时拉取星球新主题，推送到 QQ 群。适合服务器长期运行。
+ * 定时拉取星球新主题，推送到 QQ 群和/或飞书群。适合服务器长期运行。
  *
  * 用法:
  *   node daemon.mjs                             # 默认 2 分钟一次，每次查 5 条
@@ -10,6 +10,7 @@
  *   node daemon.mjs --log-dir ./logs            # 自定义日志目录
  *
  * 特性:
+ *   - QQ / 飞书 任一可选，至少启用一个
  *   - lock 文件防并发（同一时刻只跑一个实例）
  *   - 优雅退出（SIGINT / SIGTERM）
  *   - 自动日志滚动（按天分文件）
@@ -18,8 +19,9 @@
 
 import { readFileSync, writeFileSync, existsSync, mkdirSync, appendFileSync, unlinkSync, readdirSync, renameSync } from 'node:fs';
 import { join } from 'node:path';
-import { getTopics, downloadImage } from './lib/zsxq.mjs';
+import { getTopics, getTopicsAll, getTopicsWithRetry, downloadImage } from './lib/zsxq.mjs';
 import { getToken, sendWithRetry, getBotInfo, uploadMedia, sendMediaMessage } from './lib/qqbot.mjs';
+import { getTenantToken, sendTextWithRetry, sendImageWithRetry, uploadImageWithRetry } from './lib/feishu.mjs';
 
 // Playwright 备选通道（启动时懒加载）
 let getTopicsPW = null;
@@ -40,7 +42,7 @@ function parseArgs() {
     if (a[i] === '--interval') args.interval = parseInt(a[++i], 10);
     if (a[i] === '--log-dir')  args.logDir = a[++i];
     if (a[i] === '--help' || a[i] === '-h') {
-      console.log(`守护进程 - 知识星球 → QQ 群 消息转发
+      console.log(`守护进程 - 知识星球 → QQ 群 / 飞书群 消息转发
 
 用法:
   node daemon.mjs                    2 分钟轮询（每次 5 条）
@@ -56,8 +58,13 @@ function parseArgs() {
 
 const args = parseArgs();
 const C = JSON.parse(readFileSync(CONFIG_PATH, 'utf-8'));
-const { zsxq, qq, push: pushCfg } = C;
+const { zsxq, qq, feishu, push: pushCfg } = C;
 const INTERVAL_MS = (args.interval || pushCfg.intervalMinutes || 2) * 60 * 1000;
+
+// 飞书端启用判断（chatId 配了就算启用意图）
+const feishuEnabled = !!(feishu && feishu.chatId);
+// QQ 端启用判断（三要素齐全才启用，可全空=只用飞书）
+const qqEnabled = !!(qq && qq.appid && qq.secret && qq.groupOpenid && qq.groupOpenid.length >= 10);
 
 // ── 日志 ──────────────────────────────────────────────────────────────────────
 
@@ -137,26 +144,43 @@ function cleanOldLogs() {
 async function poll() {
   log('INFO', `--- 开始轮询 ---`);
 
-  // 1. Token
-  let token;
-  try {
-    token = await getToken(qq.appid, qq.secret);
-  } catch (e) {
-    log('ERROR', `Token 获取失败: ${e.message}`);
-    return;
+  // 1. Token（QQ 可选）
+  let token = null;
+  if (qqEnabled) {
+    try {
+      token = await getToken(qq.appid, qq.secret);
+    } catch (e) {
+      log('ERROR', `QQ Token 获取失败（QQ端将跳过）: ${e.message}`);
+    }
   }
 
-  // 2. 拉取主题
+  // 1b. 飞书 token（应用机器人发消息必需，失败仅告警不阻塞）
+  let feishuToken = null;
+  if (feishuEnabled) {
+    try {
+      feishuToken = await getTenantToken(feishu.appId, feishu.appSecret);
+    } catch (e) {
+      log('WARN', `飞书 tenant_token 获取失败（飞书端将无法发送）: ${e.message}`);
+    }
+  }
+
+  // 2. 拉取主题（checkLimit > 20 时翻页，知识星球 API count 上限 20）
+  const checkLimit = pushCfg.checkLimit || 5;
   let topics;
   try {
-    topics = await getTopics(zsxq.groupId, zsxq.cookie, pushCfg.checkLimit || 30);
+    if (checkLimit > 20) {
+      topics = await getTopicsAll(zsxq.groupId, zsxq.cookie, 20, checkLimit);
+    } else {
+      topics = await getTopicsWithRetry(zsxq.groupId, zsxq.cookie, checkLimit);
+    }
     log('INFO', `拉取到 ${topics.length} 条主题 (API)`);
   } catch (e) {
     log('WARN', `API 拉取失败: ${e.message}`);
     if (getTopicsPW) {
       log('INFO', '🔄 切换到 Playwright 备选通道...');
       try {
-        topics = await getTopicsPW(zsxq.groupId, zsxq.cookie, pushCfg.checkLimit || 30);
+        // Playwright 通道单页上限 20
+        topics = await getTopicsPW(zsxq.groupId, zsxq.cookie, Math.min(checkLimit, 20));
         log('INFO', `Playwright 获取到 ${topics.length} 条主题`);
       } catch (pwErr) {
         log('ERROR', `Playwright 也失败: ${pwErr.message}`);
@@ -196,42 +220,68 @@ async function poll() {
     const clean = text.replace(/<[^>]+>/g, '').replace(/&nbsp;/g, ' ').replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').trim().replace(/\n{3,}/g, '\n\n');
     const msg = clean.length > 1800 ? clean.slice(0, 1800) + '...' : clean || '(无内容)';
 
-    const result = await sendWithRetry(token, qq.groupOpenid, msg, { maxRetries: 3, baseDelay: 3000 });
+    log('INFO', `📤 [${i + 1}/${newTopics.length}] ${tid}`);
 
-    if (result.ok) {
-      log('OK', `✅ ${tid} → msg_id: ${result.msgId}`);
-      pushed[tid] = { time: now, msgId: result.msgId };
-      ok++;
+    let qqTextOk = false;
+    let anyOk = false;
 
-      // 发送图片
-      const images = t.talk?.images || [];
-      if (images.length > 0) {
-        for (let j = 0; j < images.length; j++) {
-          const img = images[j];
-          const imgUrl = img.original?.url || img.large?.url || img.url;
-          if (!imgUrl) continue;
-          try {
-            log('INFO', `  🖼️ 图片 ${j + 1}/${images.length}...`);
-            const imgData = await downloadImage(imgUrl, zsxq.cookie);
+    // QQ 文字（可选）
+    if (qqEnabled && token) {
+      const result = await sendWithRetry(token, qq.groupOpenid, msg, { maxRetries: 3, baseDelay: 3000 });
+      if (result.ok) {
+        log('OK', `  QQ 文字: ✅ msg_id: ${result.msgId}`);
+        qqTextOk = true;
+        anyOk = true;
+      } else {
+        log('FAIL', `  QQ 文字: ❌ ${result.error}`);
+      }
+    }
+
+    // 飞书文字（独立）
+    if (feishuEnabled && feishuToken) {
+      const fsResult = await sendTextWithRetry(feishuToken, feishu.chatId, msg, { maxRetries: 3, baseDelay: 3000 });
+      log(fsResult.ok ? 'OK' : 'FAIL', `  飞书文字: ${fsResult.ok ? '✅' : '⚠️ ' + fsResult.error}`);
+      if (fsResult.ok) anyOk = true;
+    }
+
+    // 图片（QQ + 飞书，复用 imgData）
+    const images = t.talk?.images || [];
+    if (images.length > 0) {
+      for (let j = 0; j < images.length; j++) {
+        const img = images[j];
+        const imgUrl = img.original?.url || img.large?.url || img.url;
+        if (!imgUrl) continue;
+        try {
+          const imgData = await downloadImage(imgUrl, zsxq.cookie);
+
+          // QQ 图片
+          if (qqEnabled && qqTextOk) {
             const upResult = await uploadMedia(token, qq.groupOpenid, imgData, `img_${Date.now()}.png`);
             if (upResult.ok) {
               const sendResult = await sendMediaMessage(token, qq.groupOpenid, upResult.file_info);
-              if (sendResult.ok) {
-                log('OK', `  ✅ 图片 msg_id: ${sendResult.msgId}`);
-              } else {
-                log('FAIL', `  ⚠️ 图片发送失败: ${sendResult.error}`);
-              }
+              log(sendResult.ok ? 'OK' : 'FAIL', `  🖼️ [${j + 1}/${images.length}] QQ: ${sendResult.ok ? '✅' : '⚠️ ' + sendResult.error}`);
             } else {
-              log('FAIL', `  ⚠️ 上传失败: ${upResult.error}`);
+              log('FAIL', `  🖼️ [${j + 1}/${images.length}] QQ: ⚠️ ${upResult.error}`);
             }
-          } catch (e) {
-            log('FAIL', `  ⚠️ 图片异常: ${e.message}`);
           }
-          if (j < images.length - 1) await new Promise(r => setTimeout(r, 2000));
+
+          // 飞书图片
+          if (feishuEnabled && feishuToken) {
+            const fsUp = await uploadImageWithRetry(feishuToken, imgData, `img_${Date.now()}.png`);
+            const fsSend = await sendImageWithRetry(feishuToken, feishu.chatId, fsUp.imageKey, { maxRetries: 3, baseDelay: 3000 });
+            log(fsSend.ok ? 'OK' : 'FAIL', `  🖼️ [${j + 1}/${images.length}] 飞书: ${fsSend.ok ? '✅' : '⚠️ ' + fsSend.error}`);
+          }
+        } catch (e) {
+          log('FAIL', `  🖼️ [${j + 1}/${images.length}] ⚠️ 图片异常: ${e.message}`);
         }
+        if (j < images.length - 1) await new Promise(r => setTimeout(r, 2000));
       }
+    }
+
+    if (anyOk) {
+      pushed[tid] = { time: now, msgId: 'ok' };
+      ok++;
     } else {
-      log('FAIL', `❌ ${tid}: ${result.error}`);
       fail++;
     }
 
@@ -254,13 +304,28 @@ async function run() {
 
   // 启动时先验证凭证
   log('INFO', `守护进程启动 | 间隔: ${(INTERVAL_MS / 60000).toFixed(0)} 分钟 | 星球: ${zsxq.groupId}`);
-  try {
-    const token = await getToken(qq.appid, qq.secret);
-    const info = await getBotInfo(token);
-    log('INFO', `QQ Bot: ${info.username} (${info.id}) ✅`);
-  } catch (e) {
-    log('ERROR', `QQ Bot 凭证验证失败: ${e.message}`);
-    process.exit(1);
+  if (feishuEnabled) {
+    log('INFO', `飞书端: 已启用(应用机器人)`);
+  }
+  if (qqEnabled) {
+    try {
+      const token = await getToken(qq.appid, qq.secret);
+      const info = await getBotInfo(token);
+      log('INFO', `QQ Bot: ${info.username} (${info.id}) ✅`);
+    } catch (e) {
+      log('WARN', `QQ Bot 凭证验证失败（QQ端将跳过）: ${e.message}`);
+    }
+  } else {
+    log('INFO', `QQ 端未启用（只用飞书）`);
+  }
+  // 飞书 token 预检（失败仅告警不退出）
+  if (feishuEnabled) {
+    try {
+      await getTenantToken(feishu.appId, feishu.appSecret);
+      log('INFO', `飞书 tenant_token 预检 ✅`);
+    } catch (e) {
+      log('WARN', `飞书 tenant_token 预检失败（飞书端将无法发送）: ${e.message}`);
+    }
   }
 
   // 加载 Playwright 备选通道
