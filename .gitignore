@@ -3,6 +3,7 @@ node_modules/
 
 # 运行时生成的数据文件
 pushed.json
+members.json
 .qq-token-cache.json
 .feishu-token-cache.json
 

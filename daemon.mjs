@@ -22,6 +22,7 @@ import { join } from 'node:path';
 import { getTopics, getTopicsAll, getTopicsWithRetry, downloadImage } from './lib/zsxq.mjs';
 import { getToken, sendWithRetry, getBotInfo, uploadMedia, sendMediaMessage } from './lib/qqbot.mjs';
 import { getTenantToken, sendTextWithRetry, sendImageWithRetry, uploadImageWithRetry } from './lib/feishu.mjs';
+import { runMemberCheck, getChatInfo } from './lib/member-monitor.mjs';
 
 // Playwright 备选通道（启动时懒加载）
 let getTopicsPW = null;
@@ -58,13 +59,15 @@ function parseArgs() {
 
 const args = parseArgs();
 const C = JSON.parse(readFileSync(CONFIG_PATH, 'utf-8'));
-const { zsxq, qq, feishu, push: pushCfg } = C;
+const { zsxq, qq, feishu, push: pushCfg, memberExpiry: memberCfg } = C;
 const INTERVAL_MS = (args.interval || pushCfg.intervalMinutes || 2) * 60 * 1000;
 
 // 飞书端启用判断（chatId 配了就算启用意图）
 const feishuEnabled = !!(feishu && feishu.chatId);
 // QQ 端启用判断（三要素齐全才启用，可全空=只用飞书）
 const qqEnabled = !!(qq && qq.appid && qq.secret && qq.groupOpenid && qq.groupOpenid.length >= 10);
+// 成员到期监控（仅飞书端启用 + 配置了 memberExpiry 才开）
+const memberMonitorEnabled = feishuEnabled && memberCfg && memberCfg.enabled !== false;
 
 // ── 日志 ──────────────────────────────────────────────────────────────────────
 
@@ -353,6 +356,99 @@ async function run() {
 
   // 启动后立即执行一次，然后进入循环
   loop();
+
+  // ── 成员到期监控（独立循环） ──────────────────────────────────────────
+  if (memberMonitorEnabled) {
+    log('INFO', `成员到期监控: 已启用 (${memberCfg.expireDays || 30}天到期, 提前${(memberCfg.remindDaysBefore || [3,0]).join('/')}天提醒)`);
+    if (memberCfg.autoRemove !== false) {
+      log('INFO', `到期自动移出: 已启用 (每天 ${memberCfg.removeHour || 20}:00 执行，需权限 im:chat.member:delete)`);
+    }
+
+    let lastExpiryCheck = 0;
+    let lastRemovalDate = '';
+
+    // 构建排除列表：群主 + 手动配置的 excludeOpenIds
+    let skipOpenIds = new Set();
+    try {
+      const msToken = await getTenantToken(feishu.appId, feishu.appSecret);
+      const chatInfo = await getChatInfo(msToken, feishu.chatId);
+      if (chatInfo.ownerId) {
+        skipOpenIds.add(chatInfo.ownerId);
+        log('INFO', `群主已排除: ${chatInfo.ownerId} (群「${chatInfo.name}」共 ${chatInfo.userCount} 人)`);
+      }
+      if (memberCfg.excludeOpenIds && Array.isArray(memberCfg.excludeOpenIds)) {
+        for (const id of memberCfg.excludeOpenIds) {
+          if (id) skipOpenIds.add(id);
+        }
+        log('INFO', `手动排除: ${memberCfg.excludeOpenIds.length} 人`);
+      }
+    } catch (e) {
+      log('WARN', `获取群主信息失败: ${e.message}`);
+    }
+
+    async function memberLoop() {
+      // 启动时立即同步 + 检查到期
+      try {
+        const msToken = await getTenantToken(feishu.appId, feishu.appSecret);
+        const result = await runMemberCheck(msToken, feishu.chatId, {
+          expireDays: memberCfg.expireDays || 30,
+          remindDaysBefore: memberCfg.remindDaysBefore || [3, 0],
+          skipOpenIds,
+        }, (msg) => log('INFO', msg));
+        lastExpiryCheck = Date.now();
+        log('INFO', `成员监控初始化完成 (${result.synced.added}新 + ${result.synced.removed}退 + ${result.reminded}提醒)`);
+      } catch (e) {
+        log('WARN', `成员监控初始化失败: ${e.message}`);
+      }
+
+      while (running) {
+        // 每 30 分钟同步成员，每 24h 检查到期（分小段 sleep，方便优雅退出）
+        for (let tick = 0; tick < 30 && running; tick++) {
+          await new Promise(r => setTimeout(r, 60 * 1000));
+        }
+        if (!running) break;
+
+        try {
+          const msToken = await getTenantToken(feishu.appId, feishu.appSecret);
+          const hrsSince = (Date.now() - lastExpiryCheck) / (3600 * 1000);
+          const doExpiry = hrsSince >= 23;
+
+          // 到期提醒
+          await runMemberCheck(msToken, feishu.chatId, {
+            expireDays: memberCfg.expireDays || 30,
+            remindDaysBefore: doExpiry ? (memberCfg.remindDaysBefore || [3, 0]) : [],
+            skipOpenIds,
+          }, (msg) => log('INFO', msg));
+
+          if (doExpiry) lastExpiryCheck = Date.now();
+
+          // 到期移出（每天 20:00 执行一次）
+          if (memberCfg.autoRemove !== false) {
+            const nowBJ = new Date(Date.now() + 8 * 3600000);
+            const todayStr = nowBJ.toISOString().slice(0, 10);
+            const currentHour = nowBJ.getHours();
+            const removeHour = memberCfg.removeHour || 20;
+
+            if (currentHour === removeHour && todayStr !== lastRemovalDate) {
+              log('INFO', `⏰ ${removeHour}:00 到期移出检查...`);
+              const rmResult = await runMemberCheck(msToken, feishu.chatId, {
+                expireDays: memberCfg.expireDays || 30,
+                remindDaysBefore: [],
+                autoRemove: true,
+                skipOpenIds,
+              }, (msg) => log('INFO', msg));
+              lastRemovalDate = todayStr;
+              log('INFO', `到期移出完成 (${rmResult.synced.added}新 + ${rmResult.synced.removed}退 + ${rmResult.reminded}移出)`);
+            }
+          }
+        } catch (e) {
+          log('WARN', `成员监控异常: ${e.message}`);
+        }
+      }
+    }
+
+    memberLoop();
+  }
 
   // 优雅退出
   const shutdown = (sig) => {

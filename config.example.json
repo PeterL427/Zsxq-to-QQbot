@@ -22,5 +22,16 @@
     "initLimit": 20,
     "checkLimit": 5,
     "sendDelayMs": 3500
+  },
+  "memberExpiry": {
+    "_comment": "飞书群成员到期提醒（需飞书端启用 + 应用权限 im:chat:readonly）。enabled=false 则关闭",
+    "enabled": true,
+    "expireDays": 30,
+    "remindDaysBefore": [3, 0],
+    "autoRemove": true,
+    "removeHour": 20,
+    "excludeOpenIds": [],
+    "_autoRemove_note": "到期当天 removeHour:00 自动移出群聊（需权限 im:chat.member:delete），设为 false 则仅提醒不移出",
+    "_excludeOpenIds_note": "不参与到期监控的 open_id 列表（群主自动排除，这里手动补充管理员等）"
   }
 }
